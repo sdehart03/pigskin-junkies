@@ -2255,7 +2255,7 @@ def render_bowl_leaderboard(conn, account):
     rows = ''.join(f'<tr><td>#{row["rank"]}</td><td>{esc(row["name"])}</td><td>{row["score"]}</td></tr>' for row in ranked)
     body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Bowl leaderboard</h1></div><div class="summary-row"><a class="button button--primary" href="/bowl/picks">Make bowl picks</a><a class="button button--ghost" href="/bowl/all-picks">View full pick table</a></div></section>
       <section class="panel"><h2>Standings</h2><p>Correct picks earn the point value assigned to each game.</p><div class="table-wrap bowl-standings-table"><table><thead><tr><th>Rank</th><th>Entry</th><th>Points</th></tr></thead><tbody>{rows}</tbody></table></div></section>'''
-    return render_layout("Pigskin Junkies | Bowl leaderboard", body, "/leaderboard", account)
+    return render_layout("Pigskin Junkies | Bowl leaderboard", body, "/bowl", account)
 
 
 def render_bowl_all_picks(conn, account):
@@ -2284,7 +2284,7 @@ def render_bowl_all_picks(conn, account):
     body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Full pick table</h1></div><a class="button button--ghost" href="/bowl">Back to bowl leaderboard</a></section>
       <section class="panel"><p>Selections and championship guesses remain private until the relevant game begins. Scroll horizontally to see every game.</p>
       <div class="table-wrap full-picks-table bowl-full-picks" style="width:100%;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden"><table><thead><tr><th>Rank</th><th>Entry</th>{headers}</tr></thead><tbody>{''.join(rows)}</tbody></table></div></section>'''
-    return render_layout("Pigskin Junkies | Bowl pick table", body, "/leaderboard", account)
+    return render_layout("Pigskin Junkies | Bowl pick table", body, "/bowl", account)
 
 
 def get_active_entry_id_from_query_or_default(entries):

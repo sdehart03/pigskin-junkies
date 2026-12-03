@@ -59,6 +59,11 @@ class BowlIntegrationTests(unittest.TestCase):
         self.assertIn('>567</td>', table)
         self.assertIn('pick-result--correct', table)
 
+    def test_bowl_results_pages_highlight_bowl_navigation(self):
+        for page in (app.render_bowl_leaderboard(self.conn, self.account), app.render_bowl_all_picks(self.conn, self.account)):
+            self.assertIn('class="main-nav__link is-active" href="/bowl"', page)
+            self.assertNotIn('class="main-nav__link is-active" href="/leaderboard"', page)
+
     def test_commissioner_routes_reject_participants(self):
         response = {}
         def start_response(status, headers):
