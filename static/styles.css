@@ -539,6 +539,18 @@ thead th,
   min-width: 1700px !important;
 }
 
+.bowl-full-picks table {
+  min-width: 0 !important;
+}
+
+.bowl-full-picks th:first-child,
+.bowl-full-picks td:first-child,
+.bowl-full-picks th:nth-child(2),
+.bowl-full-picks td:nth-child(2) {
+  z-index: 3;
+  background: #0d121e !important;
+}
+
 .full-picks-table th:nth-child(n + 3):not(:last-child),
 .full-picks-table td:nth-child(n + 3):not(:last-child) {
   width: 9.25rem;
@@ -1608,6 +1620,24 @@ tbody tr:last-child td {
   .commissioner-weekly-grid .table-wrap table,
   .panel > .table-wrap table {
     min-width: 640px;
+  }
+
+  .panel > .bowl-standings-table table {
+    min-width: 0;
+    table-layout: fixed;
+  }
+
+  .bowl-standings-table th,
+  .bowl-standings-table td {
+    padding: 10px 6px;
+    overflow-wrap: anywhere;
+  }
+
+  .bowl-standings-table th:first-child,
+  .bowl-standings-table td:first-child,
+  .bowl-standings-table th:last-child,
+  .bowl-standings-table td:last-child {
+    width: 23%;
   }
 
   .trend-labels { gap: 8px; font-size: 0.86rem; }

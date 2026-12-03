@@ -13,6 +13,8 @@ from http import cookies
 from pathlib import Path
 from wsgiref.simple_server import make_server
 from zoneinfo import ZoneInfo
+from bowl_store import ensure_bowl_schema, save_bowl_pick
+from bowl_scoring import rank_bowl_entries
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -171,6 +173,7 @@ def init_db():
         """
     )
     ensure_schema(conn)
+    ensure_bowl_schema(conn)
 
     existing = conn.execute("SELECT COUNT(*) AS count FROM accounts").fetchone()["count"]
     if existing == 0:
@@ -1043,6 +1046,7 @@ def build_nav(active):
         ("Home", "/"),
         ("Submit Picks", "/picks"),
         ("Leaderboards", "/leaderboard"),
+        ("Bowl contest", "/bowl"),
         ("Pick Trends", "/trends"),
         ("Commissioner", "/commissioner"),
     ]
@@ -1077,7 +1081,7 @@ def render_layout(title, body, active, account):
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/styles.css?v=20260920-bulk-builder" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261202-bowl" />
   </head>
   <body>
     <div class="site-shell">
@@ -1646,9 +1650,185 @@ def render_commissioner(conn, account, section="dashboard", week_id=None, bulk_g
         <a class="commissioner-hub__card" href="/commissioner/tracker"><p class="section-label">Pick tracker</p><h2>View all picks</h2><span>Scan every entry by game and quickly identify who still needs a reminder.</span><strong>Open pick tracker</strong></a>
         <a class="commissioner-hub__card" href="/commissioner/participants"><p class="section-label">Participants</p><h2>{len(accounts_with_entries)} accounts</h2><span>Create, update, and organize participant accounts and their entries.</span><strong>Manage participants</strong></a>
         <a class="commissioner-hub__card" href="/commissioner/weeks"><p class="section-label">Weeks</p><h2>{len(weeks)} configured</h2><span>Switch the active contest week or create the next one when ready.</span><strong>Manage weeks</strong></a>
+        <a class="commissioner-hub__card" href="/commissioner/bowl"><p class="section-label">Bowl contest</p><h2>Bowl setup</h2><span>Build the bowl slate separately from the regular season.</span><strong>Manage bowl games</strong></a>
       </section>
     """
     return render_layout("Pigskin Junkies | Commissioner", body, "/commissioner", account), None
+
+
+def add_bowl_game(conn, form):
+    values = game_values_from_form(form)
+    try:
+        points = int(form.get("points", ""))
+        datetime.fromisoformat(values["kickoff"] if values else "")
+    except (TypeError, ValueError):
+        return False
+    if not values or points not in (1, 2, 3, 5, 7):
+        return False
+    championship = 1 if form.get("is_championship") == "1" else 0
+    if championship and conn.execute("SELECT 1 FROM bowl_games WHERE is_championship = 1").fetchone():
+        return False
+    order = conn.execute("SELECT COALESCE(MAX(display_order), 0) + 1 FROM bowl_games").fetchone()[0]
+    conn.execute(
+        """INSERT INTO bowl_games (away_team, home_team, away_rank, home_rank, kickoff,
+            site_note, spread_text, points, display_order, is_championship)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (values["away_team"], values["home_team"], values["away_rank"], values["home_rank"],
+         values["kickoff"], values["site_note"], values["spread_text"], points, order, championship),
+    )
+    conn.commit()
+    return True
+
+
+def update_bowl_game(conn, game_id, form):
+    game = conn.execute("SELECT * FROM bowl_games WHERE id = ?", (game_id,)).fetchone()
+    values = game_values_from_form(form)
+    try:
+        points = int(form.get("points", ""))
+        datetime.fromisoformat(values["kickoff"] if values else "")
+        scores = tuple(None if not (form.get(key) or "").strip() else int(form[key])
+                       for key in ("score_away", "score_home"))
+        yards = tuple(None if not (form.get(key) or "").strip() else int(form[key])
+                      for key in ("passing_yards", "rushing_yards"))
+    except (TypeError, ValueError):
+        return "Check the game details and enter whole, nonnegative scores and yards."
+    if (not game or not values or points not in (1, 2, 3, 5, 7)
+            or any(value is not None and value < 0 for value in scores + yards)
+            or ((scores[0] is None) != (scores[1] is None))):
+        return "Check the game details and enter both final scores or leave both blank."
+    teams_changed = (game["away_team"], game["home_team"]) != (values["away_team"], values["home_team"])
+    if teams_changed and conn.execute("SELECT 1 FROM bowl_picks WHERE game_id = ? LIMIT 1", (game_id,)).fetchone():
+        return "Teams cannot be changed after picks have been submitted for this game."
+    winner = ats_winner_for_score(values, *scores) if scores[0] is not None else None
+    conn.execute("""UPDATE bowl_games SET away_team=?, home_team=?, away_rank=?, home_rank=?,
+        kickoff=?, site_note=?, spread_text=?, points=?, score_away=?, score_home=?, winner=? WHERE id=?""",
+        (values["away_team"], values["home_team"], values["away_rank"], values["home_rank"],
+         values["kickoff"], values["site_note"], values["spread_text"], points, *scores, winner, game_id))
+    if game["is_championship"]:
+        total = sum(scores) if scores[0] is not None else None
+        conn.execute("""INSERT INTO bowl_championship_result (id, total_points, passing_yards, rushing_yards)
+            VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET total_points=excluded.total_points,
+            passing_yards=excluded.passing_yards, rushing_yards=excluded.rushing_yards""", (total, *yards))
+    conn.commit()
+    return None
+
+
+def render_bowl_editor(conn, account, game, error=""):
+    favorite, spread = line_values(game["spread_text"], game["away_team"], game["home_team"])
+    actuals = conn.execute("SELECT * FROM bowl_championship_result WHERE id = 1").fetchone()
+    options = "".join(f'<option value="{esc(team)}"></option>' for team in NCAA_TEAMS)
+    error_html = f'<div class="alert alert--error">{esc(error)}</div>' if error else ""
+    yards_html = ""
+    if game["is_championship"]:
+        passing = actuals["passing_yards"] if actuals else ""
+        rushing = actuals["rushing_yards"] if actuals else ""
+        yards_html = f'''<label>Combined passing yards<input type="number" inputmode="numeric" min="0" name="passing_yards" value="{esc(passing)}" /></label>
+            <label>Combined rushing yards<input type="number" inputmode="numeric" min="0" name="rushing_yards" value="{esc(rushing)}" /></label>'''
+    body = f'''<section class="page-hero"><div><p class="eyebrow">Commissioner workspace</p><h1>Edit bowl game</h1></div>
+        <a class="button button--ghost" href="/commissioner/bowl">Back to bowl setup</a></section>
+      <section class="panel">{error_html}<datalist id="bowl-teams">{options}</datalist>
+      <form class="form-card" method="post"><div class="game-builder-grid">
+        <label>Away team<input name="away_team" list="bowl-teams" value="{esc(game["away_team"])}" required /></label>
+        <label>Away rank<select name="away_rank">{poll_rank_options(game["away_rank"])}</select></label>
+        <label>Home team<input name="home_team" list="bowl-teams" value="{esc(game["home_team"])}" required /></label>
+        <label>Home rank<select name="home_rank">{poll_rank_options(game["home_rank"])}</select></label>
+        <label>Kickoff<input type="datetime-local" name="kickoff" value="{esc(game["kickoff"])}" required /></label>
+        <label>Bowl name or location<input name="site_note" value="{esc(game["site_note"])}" /></label>
+        <label>Favorite<select name="favorite_side">{''.join(f'<option value="{side}" {"selected" if side == favorite else ""}>{label}</option>' for side, label in (("away", "Away team"), ("home", "Home team"), ("none", "Pick em")))}</select></label>
+        <label>Favorite by<input type="number" inputmode="decimal" name="spread" min="0" step="0.5" value="{esc(spread)}" /></label>
+        <label>Points<select name="points">{''.join(f'<option value="{n}" {"selected" if n == game["points"] else ""}>{n}</option>' for n in (1, 2, 3, 5, 7))}</select></label>
+        <label>Away final score<input type="number" inputmode="numeric" min="0" name="score_away" value="{esc(game["score_away"])}" /></label>
+        <label>Home final score<input type="number" inputmode="numeric" min="0" name="score_home" value="{esc(game["score_home"])}" /></label>
+        {yards_html}</div><button class="button button--primary" type="submit">Save bowl game</button></form></section>'''
+    return render_layout("Pigskin Junkies | Edit bowl game", body, "/commissioner", account)
+
+
+def render_bowl_setup(conn, account, error=""):
+    games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    rows = "".join(
+        f'<tr><td>{esc(game["away_team"])} at {esc(game["home_team"])}</td>'
+        f'<td>{esc(game["kickoff"])}</td><td>{esc(game["spread_text"])}</td>'
+        f'<td>{game["points"]}</td><td>{"Yes" if game["is_championship"] else ""}</td>'
+        f'<td><a class="button button--ghost button--small" href="/commissioner/bowl/game/{game["id"]}">Edit / score</a> '
+        f'<a class="button button--danger button--small" href="/commissioner/bowl/delete/{game["id"]}">Delete</a></td></tr>'
+        for game in games
+    )
+    options = "".join(f'<option value="{esc(team)}"></option>' for team in NCAA_TEAMS)
+    error_html = f'<div class="alert alert--error">{esc(error)}</div>' if error else ""
+    body = f'''<section class="page-hero"><div><p class="eyebrow">Commissioner workspace</p><h1>Bowl contest setup</h1></div>
+        <a class="button button--ghost" href="/commissioner">Back to commissioner</a></section>
+      <section class="panel"><div class="summary-row"><h2>Bowl games</h2><a class="button button--ghost" href="/commissioner/bowl/picks">Manage participant bowl picks</a></div><div class="table-wrap"><table><thead><tr>
+        <th>Matchup</th><th>Kickoff</th><th>Spread</th><th>Points</th><th>Championship</th><th>Manage</th>
+        </tr></thead><tbody>{rows}</tbody></table></div></section>
+      <section class="panel"><h2>Add a bowl game</h2>{error_html}
+        <datalist id="bowl-teams">{options}</datalist>
+        <form class="form-card" method="post" action="/commissioner/bowl/add"><div class="game-builder-grid">
+          <label>Away team<input name="away_team" list="bowl-teams" required /></label>
+          <label>Away rank<select name="away_rank">{poll_rank_options()}</select></label>
+          <label>Home team<input name="home_team" list="bowl-teams" required /></label>
+          <label>Home rank<select name="home_rank">{poll_rank_options()}</select></label>
+          <label>Kickoff<input type="datetime-local" name="kickoff" required /></label>
+          <label>Bowl name or location<input name="site_note" /></label>
+          <label>Favorite<select name="favorite_side"><option value="away">Away team</option><option value="home">Home team</option><option value="none">Pick 'em</option></select></label>
+          <label>Favorite by<input type="number" inputmode="decimal" name="spread" min="0" step="0.5" /></label>
+          <label>Points<select name="points"><option>1</option><option>2</option><option>3</option><option>5</option><option>7</option></select></label>
+          <label class="checkbox-row"><input type="checkbox" name="is_championship" value="1" /> Championship game</label>
+        </div><button class="button button--primary" type="submit">Add bowl game</button></form></section>'''
+    return render_layout("Pigskin Junkies | Bowl setup", body, "/commissioner", account)
+
+
+def save_bowl_commissioner_picks(conn, form):
+    entry_id = fetch_week_id(form.get("entry_id"))
+    if not conn.execute("SELECT 1 FROM entries WHERE id = ?", (entry_id,)).fetchone():
+        return "Choose a valid entry."
+    games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    selected = []
+    for game in games:
+        team = form.get(f'pick_{game["id"]}', "")
+        if team and team not in (game["away_team"], game["home_team"]):
+            return "One of the selected teams is not valid."
+        selected.append((game["id"], team))
+    try:
+        guesses = tuple(None if not (form.get(k) or "").strip() else int(form[k])
+                        for k in ("total_points", "passing_yards", "rushing_yards"))
+    except ValueError:
+        return "Tiebreaker guesses must be whole, nonnegative numbers."
+    if any(value is not None and value < 0 for value in guesses):
+        return "Tiebreaker guesses cannot be negative."
+    for game_id, team in selected:
+        if team:
+            conn.execute("""INSERT INTO bowl_picks (entry_id, game_id, selected_team, updated_at)
+                VALUES (?, ?, ?, ?) ON CONFLICT(entry_id, game_id) DO UPDATE SET
+                selected_team=excluded.selected_team, updated_at=excluded.updated_at""", (entry_id, game_id, team, now_iso()))
+        else:
+            conn.execute("DELETE FROM bowl_picks WHERE entry_id = ? AND game_id = ?", (entry_id, game_id))
+    conn.execute("""INSERT INTO bowl_tiebreakers (entry_id, total_points, passing_yards, rushing_yards)
+        VALUES (?, ?, ?, ?) ON CONFLICT(entry_id) DO UPDATE SET total_points=excluded.total_points,
+        passing_yards=excluded.passing_yards, rushing_yards=excluded.rushing_yards""", (entry_id, *guesses))
+    conn.commit()
+    return None
+
+
+def render_bowl_commissioner_picks(conn, account, entry_id=None, message=""):
+    entries = fetch_all_entries(conn)
+    active = next((entry for entry in entries if entry["id"] == entry_id), entries[0] if entries else None)
+    if not active:
+        return render_layout("Pigskin Junkies | Manage bowl picks", '<section class="panel">No entries found.</section>', "/commissioner", account)
+    games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    picks = {row["game_id"]: row["selected_team"] for row in conn.execute("SELECT * FROM bowl_picks WHERE entry_id = ?", (active["id"],))}
+    guesses = conn.execute("SELECT * FROM bowl_tiebreakers WHERE entry_id = ?", (active["id"],)).fetchone()
+    options = ''.join(f'<option value="{entry["id"]}" {"selected" if entry["id"] == active["id"] else ""}>{esc(entry["display_name"])}</option>' for entry in entries)
+    fields = ''.join(f'''<label>{esc(matchup_name(game))} ({game["points"]} points)<select name="pick_{game["id"]}">
+        <option value="">No pick</option><option value="{esc(game["away_team"])}" {"selected" if picks.get(game["id"]) == game["away_team"] else ""}>{esc(game["away_team"])}</option>
+        <option value="{esc(game["home_team"])}" {"selected" if picks.get(game["id"]) == game["home_team"] else ""}>{esc(game["home_team"])}</option></select></label>''' for game in games)
+    tie_fields = ''.join(f'<label>{label}<input type="number" min="0" inputmode="numeric" name="{key}" value="{esc(guesses[key] if guesses else None)}" /></label>' for key, label in (("total_points", "Championship total points"), ("passing_yards", "Combined passing yards"), ("rushing_yards", "Combined rushing yards")))
+    notice = f'<div class="callout">{esc(message)}</div>' if message else ''
+    body = f'''<section class="page-hero"><div><p class="eyebrow">Commissioner workspace</p><h1>Manage bowl picks</h1></div><a class="button button--ghost" href="/commissioner/bowl">Back to bowl setup</a></section>
+      <section class="panel">{notice}<p>Commissioners can enter partial picks or make corrections after lock. Saving replaces the selections shown for this entry.</p>
+      <label>Entry<select onchange="location.href='/commissioner/bowl/picks?entry_id='+encodeURIComponent(this.value)">{options}</select></label>
+      <form method="post" action="/commissioner/bowl/picks"><input type="hidden" name="entry_id" value="{active["id"]}" />
+      <div class="game-builder-grid">{fields}{tie_fields}</div><button class="button button--primary" type="submit">Save bowl picks</button></form></section>'''
+    return render_layout("Pigskin Junkies | Manage bowl picks", body, "/commissioner", account)
 
 
 def render_commissioner_pick_tracker(conn, account, week_id=None):
@@ -1975,6 +2155,7 @@ def render_picks(conn, account, message="", active_entry_id=None):
         <div class="page-hero__actions"><span class="badge">{esc(week["label"])}</span><span class="pill pill--accent">{len(games) - locked_game_count(games)} game locks remaining</span></div>
       </section>
       <section class="panel">
+        <div class="summary-row"><a class="button button--primary" href="/picks">Regular season</a><a class="button button--ghost" href="/bowl/picks">Bowl contest</a></div>
         {notice}
         <form class="pick-form" method="post" action="/picks" data-entry-id="{active_entry['id']}">
           <div class="form-row">
@@ -1989,6 +2170,120 @@ def render_picks(conn, account, message="", active_entry_id=None):
       {autosave_script}
     """
     return render_layout("Pigskin Junkies | Submit Picks", body, "/picks", account)
+
+
+def autosave_bowl_pick(conn, account, form):
+    game_id = fetch_week_id(form.get("game_id"))
+    entry_id = fetch_week_id(form.get("entry_id"))
+    game = conn.execute("SELECT * FROM bowl_games WHERE id = ?", (game_id,)).fetchone()
+    if not game:
+        raise ValueError("This game is no longer available.")
+    if game["is_championship"]:
+        try:
+            guesses = tuple(int(form.get(key, "")) for key in ("total_points", "passing_yards", "rushing_yards"))
+        except ValueError:
+            raise ValueError("Enter all three championship tiebreaker guesses.")
+        if any(value < 0 for value in guesses):
+            raise ValueError("Tiebreaker guesses cannot be negative.")
+    save_bowl_pick(conn, account["id"], entry_id, game_id, form.get("selected_team"), now_iso(), is_game_locked(game))
+    if game["is_championship"]:
+        conn.execute("""INSERT INTO bowl_tiebreakers (entry_id, total_points, passing_yards, rushing_yards)
+            VALUES (?, ?, ?, ?) ON CONFLICT(entry_id) DO UPDATE SET total_points=excluded.total_points,
+            passing_yards=excluded.passing_yards, rushing_yards=excluded.rushing_yards""", (entry_id, *guesses))
+    conn.commit()
+
+
+def render_bowl_picks(conn, account, entry_id=None):
+    entries = fetch_account_entries(conn, account["id"])
+    active = next((e for e in entries if e["id"] == entry_id), entries[0] if entries else None)
+    if not active:
+        return render_layout("Pigskin Junkies | Bowl picks", '<section class="panel">No entry is linked to your account. Contact a commissioner.</section>', "/picks", account)
+    games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    picks = {row["game_id"]: row["selected_team"] for row in conn.execute("SELECT * FROM bowl_picks WHERE entry_id = ?", (active["id"],))}
+    guesses = conn.execute("SELECT * FROM bowl_tiebreakers WHERE entry_id = ?", (active["id"],)).fetchone()
+    cards = []
+    for game in games:
+        locked = is_game_locked(game)
+        choice = picks.get(game["id"])
+        options = ''.join(f'<label class="pick-option"><input type="radio" name="pick_{game["id"]}" value="{esc(team)}" {"checked" if choice == team else ""} {"disabled" if locked else ""} /><span>{esc(pick_option_name(game, side))}</span></label>' for side, team in (("away", game["away_team"]), ("home", game["home_team"])))
+        tiebreak = ""
+        if game["is_championship"]:
+            tiebreak = ''.join(f'<label class="tiebreaker-game-field">{label}<input type="number" min="0" inputmode="numeric" data-bowl-tiebreak="{key}" value="{esc(guesses[key] if guesses else None)}" {"disabled" if locked else ""} /></label>' for key, label in (("total_points", "Total points"), ("passing_yards", "Combined passing yards"), ("rushing_yards", "Combined rushing yards")))
+        point_label = 'point' if game["points"] == 1 else 'points'
+        cards.append(f'<fieldset class="pick-game-card" data-bowl-game="{game["id"]}"><legend>{esc(matchup_name(game))} | {game["points"]} {point_label}</legend><div class="pick-game-card__meta">{esc(pick_card_meta(game))}</div><div class="pick-options">{options}</div>{tiebreak}{"<span>Locked</span>" if locked else ""}</fieldset>')
+    entry_options = ''.join(f'<option value="{entry["id"]}" {"selected" if entry["id"] == active["id"] else ""}>{esc(entry["display_name"])}</option>' for entry in entries)
+    body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Make your bowl picks</h1></div></section>
+      <section class="panel"><div class="summary-row"><a class="button button--ghost" href="/picks">Regular season</a><a class="button button--primary" href="/bowl/picks">Bowl contest</a><a class="button button--ghost" href="/bowl">Bowl leaderboard</a></div>
+      <p>Each game locks one minute before kickoff. Championship guesses save with the championship pick.</p>
+      <label>Entry<select id="bowl-entry" onchange="location.href='/bowl/picks?entry_id='+encodeURIComponent(this.value)">{entry_options}</select></label>
+      <div class="pick-game-grid">{''.join(cards) or '<p>No bowl games have been added yet.</p>'}</div>
+      <p id="bowl-save-status" aria-live="polite">Picks save automatically.</p></section>
+      <script>(() => {{ let queue = Promise.resolve(); const status = document.getElementById('bowl-save-status');
+        document.querySelectorAll('[data-bowl-game]').forEach(card => {{
+          const save = () => {{ const selected = card.querySelector('input[type=radio]:checked'); if (!selected) return;
+            const data = new URLSearchParams({{entry_id: '{active["id"]}', game_id: card.dataset.bowlGame, selected_team: selected.value}});
+            const fields = card.querySelectorAll('[data-bowl-tiebreak]');
+            for (const field of fields) {{ if (!field.value.trim()) {{ status.textContent = 'Enter all three championship guesses to save this pick.'; return; }} data.set(field.dataset.bowlTiebreak, field.value); }}
+            status.textContent = 'Saving...'; queue = queue.catch(() => {{}}).then(async () => {{ const response = await fetch('/bowl/picks/autosave', {{method:'POST', body:data}}); const message = await response.text(); if (!response.ok) throw new Error(message); status.textContent = message; }}).catch(error => {{ status.textContent = 'Not saved: ' + error.message; }});
+          }}; card.querySelectorAll('input').forEach(input => input.addEventListener('change', save));
+        }});
+      }})();</script>'''
+    return render_layout("Pigskin Junkies | Bowl picks", body, "/picks", account)
+
+
+def bowl_results(conn):
+    games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    score_games = [{"id": game["id"], "winner": game["winner"], "points": game["points"],
+                    "started": has_game_started(game)} for game in games]
+    all_picks = {}
+    for pick in conn.execute("SELECT * FROM bowl_picks"):
+        all_picks.setdefault(pick["entry_id"], {})[pick["game_id"]] = pick["selected_team"]
+    guesses = {row["entry_id"]: row for row in conn.execute("SELECT * FROM bowl_tiebreakers")}
+    actual = conn.execute("SELECT * FROM bowl_championship_result WHERE id=1").fetchone()
+    championship = next((game for game in games if game["is_championship"]), None)
+    if not championship or not has_game_started(championship):
+        actual = None
+    actuals = tuple(actual[key] if actual else None for key in ("total_points", "passing_yards", "rushing_yards"))
+    entries = [{"entry_id": entry["id"], "name": entry["display_name"], "selections": all_picks.get(entry["id"], {}),
+                "tiebreakers": tuple(guesses[entry["id"]][key] if entry["id"] in guesses else None for key in ("total_points", "passing_yards", "rushing_yards"))} for entry in fetch_all_entries(conn)]
+    return rank_bowl_entries(entries, score_games, actuals)
+
+
+def render_bowl_leaderboard(conn, account):
+    ranked = bowl_results(conn)
+    rows = ''.join(f'<tr><td>#{row["rank"]}</td><td>{esc(row["name"])}</td><td>{row["score"]}</td></tr>' for row in ranked)
+    body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Bowl leaderboard</h1></div><div class="summary-row"><a class="button button--primary" href="/bowl/picks">Make bowl picks</a><a class="button button--ghost" href="/bowl/all-picks">View full pick table</a></div></section>
+      <section class="panel"><h2>Standings</h2><p>Correct picks earn the point value assigned to each game.</p><div class="table-wrap bowl-standings-table"><table><thead><tr><th>Rank</th><th>Entry</th><th>Points</th></tr></thead><tbody>{rows}</tbody></table></div></section>'''
+    return render_layout("Pigskin Junkies | Bowl leaderboard", body, "/leaderboard", account)
+
+
+def render_bowl_all_picks(conn, account):
+    games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    results = bowl_results(conn)
+    championship = next((game for game in games if game["is_championship"]), None)
+    visible_guesses = championship and has_game_started(championship)
+    headers = ''.join(f'<th>{esc(matchup_name(game))}<br /><small>{esc(game["spread_text"])} | {game["points"]} pts</small></th>' for game in games)
+    headers += '<th>Championship points</th><th>Passing yards</th><th>Rushing yards</th><th>Total</th>'
+    rows = []
+    for entry in results:
+        cells = []
+        for game in games:
+            selection = entry["selections"].get(game["id"])
+            if not has_game_started(game):
+                cells.append('<td>Private</td>')
+            elif not selection:
+                cells.append('<td>—</td>')
+            else:
+                status = 'pick-result--pending' if not game["winner"] else ('pick-result--correct' if selection == game["winner"] else 'pick-result--incorrect')
+                cells.append(f'<td class="pick-result {status}">{esc(selection)}</td>')
+        for guess in entry["tiebreakers"]:
+            value = (guess if guess is not None else '—') if visible_guesses else 'Private'
+            cells.append(f'<td>{esc(value)}</td>')
+        rows.append(f'<tr><td>#{entry["rank"]}</td><td>{esc(entry["name"])}</td>{"".join(cells)}<td>{entry["score"]}</td></tr>')
+    body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Full pick table</h1></div><a class="button button--ghost" href="/bowl">Back to bowl leaderboard</a></section>
+      <section class="panel"><p>Selections and championship guesses remain private until the relevant game begins. Scroll horizontally to see every game.</p>
+      <div class="table-wrap full-picks-table bowl-full-picks" style="width:100%;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden"><table><thead><tr><th>Rank</th><th>Entry</th>{headers}</tr></thead><tbody>{''.join(rows)}</tbody></table></div></section>'''
+    return render_layout("Pigskin Junkies | Bowl pick table", body, "/leaderboard", account)
 
 
 def get_active_entry_id_from_query_or_default(entries):
@@ -2442,6 +2737,8 @@ def delete_account(conn, account_id, acting_account_id):
 
     entry_rows = conn.execute("SELECT id FROM entries WHERE account_id = ?", (account_id,)).fetchall()
     for entry in entry_rows:
+        conn.execute("DELETE FROM bowl_picks WHERE entry_id = ?", (entry["id"],))
+        conn.execute("DELETE FROM bowl_tiebreakers WHERE entry_id = ?", (entry["id"],))
         pick_rows = conn.execute("SELECT id FROM picks WHERE entry_id = ?", (entry["id"],)).fetchall()
         for pick in pick_rows:
             conn.execute("DELETE FROM pick_items WHERE pick_id = ?", (pick["id"],))
@@ -2456,6 +2753,8 @@ def delete_entry(conn, entry_id):
     entry = conn.execute("SELECT * FROM entries WHERE id = ?", (entry_id,)).fetchone()
     if not entry:
         return False
+    conn.execute("DELETE FROM bowl_picks WHERE entry_id = ?", (entry_id,))
+    conn.execute("DELETE FROM bowl_tiebreakers WHERE entry_id = ?", (entry_id,))
     pick_rows = conn.execute("SELECT id FROM picks WHERE entry_id = ?", (entry_id,)).fetchall()
     for pick in pick_rows:
         conn.execute("DELETE FROM pick_items WHERE pick_id = ?", (pick["id"],))
@@ -2965,6 +3264,100 @@ def app(environ, start_response):
         conn.close()
         return html_response(start_response, body)
 
+    if path in {"/commissioner/bowl", "/commissioner/bowl/add"} and method in {"GET", "POST"}:
+        if not account:
+            conn.close()
+            return redirect(start_response, "/login?next=commissioner")
+        if not account["is_commissioner"]:
+            conn.close()
+            return redirect(start_response, "/picks")
+        if path == "/commissioner/bowl" and method == "GET":
+            body = render_bowl_setup(conn, account)
+            conn.close()
+            return html_response(start_response, body)
+        if path == "/commissioner/bowl/add" and method == "POST":
+            form = read_post_data(environ)
+            if add_bowl_game(conn, form):
+                conn.close()
+                return redirect(start_response, "/commissioner/bowl")
+            body = render_bowl_setup(conn, account, "Check the game details and point value. Only one championship game can be assigned.")
+            conn.close()
+            return html_response(start_response, body, status="400 Bad Request")
+
+    if path == "/commissioner/bowl/picks" and method in {"GET", "POST"}:
+        if not account:
+            conn.close()
+            return redirect(start_response, "/login?next=commissioner")
+        if not account["is_commissioner"]:
+            conn.close()
+            return redirect(start_response, "/picks")
+        if method == "POST":
+            form = read_post_data(environ)
+            error = save_bowl_commissioner_picks(conn, form)
+            if error:
+                body = render_bowl_commissioner_picks(conn, account, fetch_week_id(form.get("entry_id")), error)
+                conn.close()
+                return html_response(start_response, body, status="400 Bad Request")
+            conn.close()
+            return redirect(start_response, "/commissioner/bowl/picks?entry_id=" + urllib.parse.quote(form["entry_id"]) + "&saved=1")
+        body = render_bowl_commissioner_picks(conn, account, fetch_week_id(query.get("entry_id", [None])[0]), "Picks saved." if query.get("saved", [""])[0] == "1" else "")
+        conn.close()
+        return html_response(start_response, body)
+
+    if path.startswith("/commissioner/bowl/delete/") and method in {"GET", "POST"}:
+        if not account:
+            conn.close()
+            return redirect(start_response, "/login?next=commissioner")
+        if not account["is_commissioner"]:
+            conn.close()
+            return redirect(start_response, "/picks")
+        game_id = fetch_week_id(path[len("/commissioner/bowl/delete/"):])
+        game = conn.execute("SELECT * FROM bowl_games WHERE id = ?", (game_id,)).fetchone()
+        if not game:
+            conn.close()
+            return text_response(start_response, "Game not found", status="404 Not Found")
+        if method == "POST" and read_post_data(environ).get("confirm_delete") == "yes":
+            conn.execute("DELETE FROM bowl_picks WHERE game_id = ?", (game_id,))
+            if game["is_championship"]:
+                conn.execute("DELETE FROM bowl_tiebreakers")
+                conn.execute("DELETE FROM bowl_championship_result")
+            conn.execute("DELETE FROM bowl_games WHERE id = ?", (game_id,))
+            conn.commit()
+            conn.close()
+            return redirect(start_response, "/commissioner/bowl")
+        warning = " This will also remove all championship guesses and results." if game["is_championship"] else ""
+        body = render_layout("Pigskin Junkies | Delete bowl game", f'''<section class="panel"><h1>Delete {esc(matchup_name(game))}?</h1>
+            <div class="callout">This permanently removes the game and all picks for it.{warning}</div>
+            <form method="post"><input type="hidden" name="confirm_delete" value="yes" />
+            <button class="button button--danger" type="submit">Confirm delete</button>
+            <a class="button button--ghost" href="/commissioner/bowl">Cancel</a></form></section>''', "/commissioner", account)
+        conn.close()
+        return html_response(start_response, body)
+
+    if path.startswith("/commissioner/bowl/game/") and method in {"GET", "POST"}:
+        if not account:
+            conn.close()
+            return redirect(start_response, "/login?next=commissioner")
+        if not account["is_commissioner"]:
+            conn.close()
+            return redirect(start_response, "/picks")
+        game_id = fetch_week_id(path[len("/commissioner/bowl/game/"):])
+        game = conn.execute("SELECT * FROM bowl_games WHERE id = ?", (game_id,)).fetchone()
+        if not game:
+            conn.close()
+            return text_response(start_response, "Game not found", status="404 Not Found")
+        if method == "POST":
+            error = update_bowl_game(conn, game_id, read_post_data(environ))
+            if not error:
+                conn.close()
+                return redirect(start_response, "/commissioner/bowl")
+            body = render_bowl_editor(conn, account, game, error)
+            conn.close()
+            return html_response(start_response, body, status="400 Bad Request")
+        body = render_bowl_editor(conn, account, game)
+        conn.close()
+        return html_response(start_response, body)
+
     if path.startswith("/commissioner/game/") and path.endswith("/edit") and method == "GET":
         if not account:
             conn.close()
@@ -3232,6 +3625,38 @@ def app(environ, start_response):
         delete_week(conn, target["id"])
         conn.close()
         return redirect(start_response, "/commissioner/weeks")
+
+    if path == "/bowl/all-picks" and method == "GET":
+        body = render_bowl_all_picks(conn, account)
+        conn.close()
+        return html_response(start_response, body)
+
+    if path == "/bowl" and method == "GET":
+        body = render_bowl_leaderboard(conn, account)
+        conn.close()
+        return html_response(start_response, body)
+
+    if path == "/bowl/picks" and method == "GET":
+        if not account:
+            conn.close()
+            return redirect(start_response, "/login")
+        entry_id = fetch_week_id(query.get("entry_id", [None])[0])
+        body = render_bowl_picks(conn, account, entry_id)
+        conn.close()
+        return html_response(start_response, body)
+
+    if path == "/bowl/picks/autosave" and method == "POST":
+        if not account:
+            conn.close()
+            return text_response(start_response, "Please sign in again.", status="401 Unauthorized")
+        try:
+            autosave_bowl_pick(conn, account, read_post_data(environ))
+        except ValueError as error:
+            conn.rollback()
+            conn.close()
+            return text_response(start_response, str(error), status="400 Bad Request")
+        conn.close()
+        return text_response(start_response, "Pick saved.")
 
     if path == "/picks" and method == "GET":
         if account:
