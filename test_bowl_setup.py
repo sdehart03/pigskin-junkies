@@ -50,6 +50,45 @@ class BowlSetupTests(unittest.TestCase):
         self.assertIsNotNone(app.update_bowl_game(self.conn, 1, form))
         self.assertEqual(self.conn.execute("SELECT away_team FROM bowl_games").fetchone()[0], "Alabama")
 
+    def test_batch_adds_all_games_without_touching_regular_season(self):
+        batch = {"bulk_game_count": "2"}
+        for index in (1, 2):
+            for key, value in self.form.items():
+                if key != "is_championship" or index == 2:
+                    batch[f"game_{index}_{key}"] = value
+        batch["game_2_points"] = "7"
+        self.assertTrue(app.add_bulk_bowl_games(self.conn, batch))
+        games = self.conn.execute("SELECT * FROM bowl_games ORDER BY display_order").fetchall()
+        self.assertEqual([(game["points"], game["is_championship"]) for game in games], [(5, 0), (7, 1)])
+        self.assertEqual(self.conn.execute("SELECT name FROM games").fetchone()[0], "Regular season")
+
+    def test_invalid_batch_adds_nothing_and_keeps_form_values(self):
+        batch = {"bulk_game_count": "2"}
+        for index in (1, 2):
+            for key, value in self.form.items():
+                batch[f"game_{index}_{key}"] = value
+        self.assertFalse(app.add_bulk_bowl_games(self.conn, batch))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM bowl_games").fetchone()[0], 0)
+        account = {"name": "Commissioner", "is_commissioner": 1}
+        page = app.render_bowl_setup(self.conn, account, "Check games", 2, batch)
+        self.assertIn('name="game_2_away_team" list="bowl-teams" value="Alabama"', page)
+
+    def test_full_47_game_slate(self):
+        batch = {"bulk_game_count": "47"}
+        for index in range(1, 48):
+            for key, value in self.form.items():
+                if key != "is_championship" or index == 47:
+                    batch[f"game_{index}_{key}"] = value
+        self.assertTrue(app.add_bulk_bowl_games(self.conn, batch))
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM bowl_games").fetchone()[0], 47)
+        self.assertEqual(self.conn.execute("SELECT display_order FROM bowl_games WHERE is_championship=1").fetchone()[0], 47)
+        account = {"name": "Commissioner", "is_commissioner": 1}
+        page = app.render_bowl_setup(self.conn, account, bulk_game_count=47)
+        self.assertIn('name="game_47_away_team"', page)
+        self.assertIn('Add 47 bowl games', page)
+        self.assertFalse(app.add_bulk_bowl_games(self.conn, {"bulk_game_count": "51"}))
+        self.assertEqual(app.bulk_game_count_from_value(47), 25)
+
 
 if __name__ == "__main__":
     unittest.main()

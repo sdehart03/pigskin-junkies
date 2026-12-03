@@ -26,6 +26,7 @@ PORT = int(os.environ.get("PORT", "8001"))
 COOKIE_SECURE = os.environ.get("PIGSKIN_JUNKIES_COOKIE_SECURE", "0") == "1"
 REGISTRATION_PASSWORD = os.environ.get("PIGSKIN_JUNKIES_REGISTRATION_PASSWORD", "pigskin2026")
 CONTEST_TIME_ZONE = ZoneInfo("America/New_York")
+BOWL_BATCH_LIMIT = 50
 
 # Searchable suggestions for the weekly game builder. Commissioners can still type a
 # custom team name for FCS, neutral-site, or future realignment matchups.
@@ -591,6 +592,14 @@ def bulk_game_count_from_value(value):
     except (TypeError, ValueError):
         return 1
     return min(25, max(1, count))
+
+
+def bowl_game_count_from_value(value):
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return 1
+    return min(BOWL_BATCH_LIMIT, max(1, count))
 
 
 def fetch_week_id(value):
@@ -1680,6 +1689,45 @@ def add_bowl_game(conn, form):
     return True
 
 
+def add_bulk_bowl_games(conn, form):
+    try:
+        count = int(form.get("bulk_game_count", ""))
+    except (TypeError, ValueError):
+        return False
+    if not 1 <= count <= BOWL_BATCH_LIMIT:
+        return False
+    games = []
+    for index in range(1, count + 1):
+        prefix = f"game_{index}_"
+        values = game_values_from_form(form, prefix)
+        try:
+            points = int(form.get(prefix + "points", ""))
+            datetime.fromisoformat(values["kickoff"] if values else "")
+        except (TypeError, ValueError):
+            return False
+        if not values or points not in (1, 2, 3, 5, 7):
+            return False
+        games.append((values, points, int(form.get(prefix + "is_championship") == "1")))
+    championship_count = sum(game[2] for game in games)
+    if championship_count > 1 or (championship_count and conn.execute(
+        "SELECT 1 FROM bowl_games WHERE is_championship = 1"
+    ).fetchone()):
+        return False
+    try:
+        with conn:
+            order = conn.execute("SELECT COALESCE(MAX(display_order), 0) + 1 FROM bowl_games").fetchone()[0]
+            for values, points, championship in games:
+                conn.execute("""INSERT INTO bowl_games (away_team, home_team, away_rank, home_rank,
+                    kickoff, site_note, spread_text, points, display_order, is_championship)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (values["away_team"], values["home_team"], values["away_rank"], values["home_rank"],
+                     values["kickoff"], values["site_note"], values["spread_text"], points, order, championship))
+                order += 1
+    except sqlite3.IntegrityError:
+        return False
+    return True
+
+
 def update_bowl_game(conn, game_id, form):
     game = conn.execute("SELECT * FROM bowl_games WHERE id = ?", (game_id,)).fetchone()
     values = game_values_from_form(form)
@@ -1743,8 +1791,10 @@ def render_bowl_editor(conn, account, game, error=""):
     return render_layout("Pigskin Junkies | Edit bowl game", body, "/commissioner", account)
 
 
-def render_bowl_setup(conn, account, error=""):
+def render_bowl_setup(conn, account, error="", bulk_game_count=1, form=None):
     games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    bulk_game_count = bowl_game_count_from_value(bulk_game_count)
+    form = form or {}
     rows = "".join(
         f'<tr><td>{esc(game["away_team"])} at {esc(game["home_team"])}</td>'
         f'<td>{esc(game["kickoff"])}</td><td>{esc(game["spread_text"])}</td>'
@@ -1755,25 +1805,46 @@ def render_bowl_setup(conn, account, error=""):
     )
     options = "".join(f'<option value="{esc(team)}"></option>' for team in NCAA_TEAMS)
     error_html = f'<div class="alert alert--error">{esc(error)}</div>' if error else ""
+    count_options = ''.join(f'<option value="{n}" {"selected" if n == bulk_game_count else ""}>{n}</option>' for n in range(1, BOWL_BATCH_LIMIT + 1))
+    cards = []
+    for index in range(1, bulk_game_count + 1):
+        prefix = f"game_{index}_"
+        def value(name):
+            return esc(form.get(prefix + name, ""))
+        favorite = form.get(prefix + "favorite_side", "away")
+        points = form.get(prefix + "points", "1")
+        away_rank = poll_rank_from_form(form, prefix + "away_rank")
+        home_rank = poll_rank_from_form(form, prefix + "home_rank")
+        favorites = ''.join(f'<option value="{side}" {"selected" if side == favorite else ""}>{label}</option>' for side, label in (("away", "Away team"), ("home", "Home team"), ("none", "Pick em")))
+        point_options = ''.join(f'<option value="{n}" {"selected" if str(n) == points else ""}>{n}</option>' for n in (1, 2, 3, 5, 7))
+        checked = 'checked' if form.get(prefix + "is_championship") == "1" else ''
+        cards.append(f'''<fieldset class="bulk-game-card"><legend>Game {len(games) + index:02d}</legend><div class="game-builder-grid">
+          <label>Away team<input name="{prefix}away_team" list="bowl-teams" value="{value("away_team")}" required /></label>
+          <label>Away rank<select name="{prefix}away_rank">{poll_rank_options(away_rank)}</select></label>
+          <label>Home team<input name="{prefix}home_team" list="bowl-teams" value="{value("home_team")}" required /></label>
+          <label>Home rank<select name="{prefix}home_rank">{poll_rank_options(home_rank)}</select></label>
+          <label>Kickoff<input type="datetime-local" name="{prefix}kickoff" value="{value("kickoff")}" required /></label>
+          <label>Bowl name or location<input name="{prefix}site_note" value="{value("site_note")}" /></label>
+          <label>Favorite<select name="{prefix}favorite_side">{favorites}</select></label>
+          <label>Favorite by<input type="number" inputmode="decimal" name="{prefix}spread" min="0" step="0.5" value="{value("spread")}" /></label>
+          <label>Points<select name="{prefix}points">{point_options}</select></label>
+          <label class="checkbox-row"><input type="checkbox" name="{prefix}is_championship" value="1" {checked} /> Championship game</label>
+        </div></fieldset>''')
     body = f'''<section class="page-hero"><div><p class="eyebrow">Commissioner workspace</p><h1>Bowl contest setup</h1></div>
         <a class="button button--ghost" href="/commissioner">Back to commissioner</a></section>
       <section class="panel"><div class="summary-row"><h2>Bowl games</h2><a class="button button--ghost" href="/commissioner/bowl/picks">Manage participant bowl picks</a></div><div class="table-wrap"><table><thead><tr>
         <th>Matchup</th><th>Kickoff</th><th>Spread</th><th>Points</th><th>Championship</th><th>Manage</th>
         </tr></thead><tbody>{rows}</tbody></table></div></section>
-      <section class="panel"><h2>Add a bowl game</h2>{error_html}
+      <section class="panel"><h2>Add bowl games</h2>{error_html}
         <datalist id="bowl-teams">{options}</datalist>
-        <form class="form-card" method="post" action="/commissioner/bowl/add"><div class="game-builder-grid">
-          <label>Away team<input name="away_team" list="bowl-teams" required /></label>
-          <label>Away rank<select name="away_rank">{poll_rank_options()}</select></label>
-          <label>Home team<input name="home_team" list="bowl-teams" required /></label>
-          <label>Home rank<select name="home_rank">{poll_rank_options()}</select></label>
-          <label>Kickoff<input type="datetime-local" name="kickoff" required /></label>
-          <label>Bowl name or location<input name="site_note" /></label>
-          <label>Favorite<select name="favorite_side"><option value="away">Away team</option><option value="home">Home team</option><option value="none">Pick 'em</option></select></label>
-          <label>Favorite by<input type="number" inputmode="decimal" name="spread" min="0" step="0.5" /></label>
-          <label>Points<select name="points"><option>1</option><option>2</option><option>3</option><option>5</option><option>7</option></select></label>
-          <label class="checkbox-row"><input type="checkbox" name="is_championship" value="1" /> Championship game</label>
-        </div><button class="button button--primary" type="submit">Add bowl game</button></form></section>'''
+        <form class="bulk-game-count" method="get" action="/commissioner/bowl">
+          <label>Games to add now<select name="bulk_game_count">{count_options}</select></label>
+          <button class="button button--ghost button--small" type="submit">Build entry form</button>
+        </form>
+        <form class="form-card bulk-game-form" method="post" action="/commissioner/bowl/bulk-add">
+          <input type="hidden" name="bulk_game_count" value="{bulk_game_count}" />
+          {''.join(cards)}<button class="button button--primary" type="submit">Add {bulk_game_count} bowl game{"s" if bulk_game_count != 1 else ""}</button>
+        </form></section>'''
     return render_layout("Pigskin Junkies | Bowl setup", body, "/commissioner", account)
 
 
@@ -3265,7 +3336,7 @@ def app(environ, start_response):
         conn.close()
         return html_response(start_response, body)
 
-    if path in {"/commissioner/bowl", "/commissioner/bowl/add"} and method in {"GET", "POST"}:
+    if path in {"/commissioner/bowl", "/commissioner/bowl/add", "/commissioner/bowl/bulk-add"} and method in {"GET", "POST"}:
         if not account:
             conn.close()
             return redirect(start_response, "/login?next=commissioner")
@@ -3273,7 +3344,7 @@ def app(environ, start_response):
             conn.close()
             return redirect(start_response, "/picks")
         if path == "/commissioner/bowl" and method == "GET":
-            body = render_bowl_setup(conn, account)
+            body = render_bowl_setup(conn, account, bulk_game_count=query.get("bulk_game_count", [1])[0])
             conn.close()
             return html_response(start_response, body)
         if path == "/commissioner/bowl/add" and method == "POST":
@@ -3282,6 +3353,14 @@ def app(environ, start_response):
                 conn.close()
                 return redirect(start_response, "/commissioner/bowl")
             body = render_bowl_setup(conn, account, "Check the game details and point value. Only one championship game can be assigned.")
+            conn.close()
+            return html_response(start_response, body, status="400 Bad Request")
+        if path == "/commissioner/bowl/bulk-add" and method == "POST":
+            form = read_post_data(environ)
+            if add_bulk_bowl_games(conn, form):
+                conn.close()
+                return redirect(start_response, "/commissioner/bowl")
+            body = render_bowl_setup(conn, account, "No games were added. Check all game details and assign only one championship game.", form.get("bulk_game_count"), form)
             conn.close()
             return html_response(start_response, body, status="400 Bad Request")
 
