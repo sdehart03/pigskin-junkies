@@ -1081,7 +1081,7 @@ def render_layout(title, body, active, account):
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/styles.css?v=20261202-bowl" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261202-contest-switch" />
   </head>
   <body>
     <div class="site-shell">
@@ -2155,7 +2155,7 @@ def render_picks(conn, account, message="", active_entry_id=None):
         <div class="page-hero__actions"><span class="badge">{esc(week["label"])}</span><span class="pill pill--accent">{len(games) - locked_game_count(games)} game locks remaining</span></div>
       </section>
       <section class="panel">
-        <div class="summary-row"><a class="button button--primary" href="/picks">Regular season</a><a class="button button--ghost" href="/bowl/picks">Bowl contest</a></div>
+        <nav class="contest-switch" aria-label="Choose contest"><a class="button button--primary" aria-current="page" href="/picks">Regular season</a><a class="button button--ghost" href="/bowl/picks">Bowl contest</a></nav>
         {notice}
         <form class="pick-form" method="post" action="/picks" data-entry-id="{active_entry['id']}">
           <div class="form-row">
@@ -2213,7 +2213,8 @@ def render_bowl_picks(conn, account, entry_id=None):
         cards.append(f'<fieldset class="pick-game-card" data-bowl-game="{game["id"]}"><legend>{esc(matchup_name(game))} | {game["points"]} {point_label}</legend><div class="pick-game-card__meta">{esc(pick_card_meta(game))}</div><div class="pick-options">{options}</div>{tiebreak}{"<span>Locked</span>" if locked else ""}</fieldset>')
     entry_options = ''.join(f'<option value="{entry["id"]}" {"selected" if entry["id"] == active["id"] else ""}>{esc(entry["display_name"])}</option>' for entry in entries)
     body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Make your bowl picks</h1></div></section>
-      <section class="panel"><div class="summary-row"><a class="button button--ghost" href="/picks">Regular season</a><a class="button button--primary" href="/bowl/picks">Bowl contest</a><a class="button button--ghost" href="/bowl">Bowl leaderboard</a></div>
+      <section class="panel"><nav class="contest-switch" aria-label="Choose contest"><a class="button button--ghost" href="/picks">Regular season</a><a class="button button--primary" aria-current="page" href="/bowl/picks">Bowl contest</a></nav>
+      <p><a href="/bowl">View bowl leaderboard</a></p>
       <p>Each game locks one minute before kickoff. Championship guesses save with the championship pick.</p>
       <label>Entry<select id="bowl-entry" onchange="location.href='/bowl/picks?entry_id='+encodeURIComponent(this.value)">{entry_options}</select></label>
       <div class="pick-game-grid">{''.join(cards) or '<p>No bowl games have been added yet.</p>'}</div>

@@ -1146,6 +1146,15 @@ tbody tr:last-child td {
   align-items: center;
 }
 
+.contest-switch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
 .commissioner-hub {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
