@@ -64,6 +64,20 @@ class BowlIntegrationTests(unittest.TestCase):
             self.assertIn('class="main-nav__link is-active" href="/bowl"', page)
             self.assertNotIn('class="main-nav__link is-active" href="/leaderboard"', page)
 
+    def test_bowl_trends_stay_private_until_kickoff(self):
+        with patch.object(app, "contest_now", return_value=datetime(2026, 12, 20, 11, 58)):
+            app.autosave_bowl_pick(self.conn, self.account, self.pick)
+        self.conn.execute("INSERT INTO bowl_picks VALUES (2, 1, 'Alabama', 'now')")
+        with patch.object(app, "fetch_current_week", return_value={"id": 7, "label": "Week 7"}), patch.object(app, "contest_now", return_value=datetime(2026, 12, 20, 11, 59)):
+            before = app.render_trends(self.conn, self.account, "bowl")
+        self.assertIn("Pick trends unlock at kickoff", before)
+        self.assertNotIn('class="trend-scale"', before)
+        with patch.object(app, "fetch_current_week", return_value={"id": 7, "label": "Week 7"}), patch.object(app, "contest_now", return_value=datetime(2026, 12, 20, 12, 0)):
+            after = app.render_trends(self.conn, self.account, "bowl")
+        self.assertIn('class="trend-scale"', after)
+        self.assertIn('width: 25.0%', after)
+        self.assertIn('href="/trends?contest=bowl"', after)
+
     def test_commissioner_routes_reject_participants(self):
         response = {}
         def start_response(status, headers):

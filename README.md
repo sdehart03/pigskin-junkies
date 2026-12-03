@@ -23,20 +23,11 @@ Suggested host:
 Recommended production environment variables:
 
 - `PIGSKIN_JUNKIES_SECRET`
+- `PIGSKIN_JUNKIES_REGISTRATION_PASSWORD`
 - `PIGSKIN_JUNKIES_COOKIE_SECURE=1`
 - `PIGSKIN_JUNKIES_DB_PATH`
 
-Demo commissioner accounts:
-
-- `scott@pigskin-junkies.com / pigskin12`
-- `alex@pigskin-junkies.com / pigskin34`
-
-Participant accounts:
-
-- `jamie@pigskin-junkies.com / pigskin56`
-- `morgan@pigskin-junkies.com / pigskin78`
-- `taylor@pigskin-junkies.com / pigskin90`
-- `casey@pigskin-junkies.com / pigskin11`
+For local demo accounts, set `PIGSKIN_JUNKIES_DEMO_PASSWORD` before the demo database is first created. If it is not set, demo accounts receive random passwords and cannot be signed into with a shared default.
 
 Deployment outline:
 

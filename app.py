@@ -20,11 +20,15 @@ from bowl_scoring import rank_bowl_entries
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("PIGSKIN_JUNKIES_DB_PATH", str(BASE_DIR / "pigskin_junkies.db")))
 STATIC_DIR = BASE_DIR / "static"
-SECRET_KEY = os.environ.get("PIGSKIN_JUNKIES_SECRET", "change-this-before-production")
+SECRET_KEY = os.environ.get("PIGSKIN_JUNKIES_SECRET")
+if not SECRET_KEY:
+    if os.environ.get("RENDER"):
+        raise RuntimeError("PIGSKIN_JUNKIES_SECRET must be configured on Render")
+    SECRET_KEY = secrets.token_urlsafe(32)
 HOST = os.environ.get("PIGSKIN_JUNKIES_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8001"))
-COOKIE_SECURE = os.environ.get("PIGSKIN_JUNKIES_COOKIE_SECURE", "0") == "1"
-REGISTRATION_PASSWORD = os.environ.get("PIGSKIN_JUNKIES_REGISTRATION_PASSWORD", "pigskin2026")
+COOKIE_SECURE = os.environ.get("PIGSKIN_JUNKIES_COOKIE_SECURE", "1" if os.environ.get("RENDER") else "0") == "1"
+REGISTRATION_PASSWORD = os.environ.get("PIGSKIN_JUNKIES_REGISTRATION_PASSWORD", "")
 CONTEST_TIME_ZONE = ZoneInfo("America/New_York")
 BOWL_BATCH_LIMIT = 50
 
@@ -250,15 +254,16 @@ def ensure_schema(conn):
 
 def seed_database(conn):
     accounts = [
-        ("Scott", "scott@pigskin-junkies.com", "pigskin12", 1),
-        ("Alex", "alex@pigskin-junkies.com", "pigskin34", 1),
-        ("Jamie", "jamie@pigskin-junkies.com", "pigskin56", 0),
-        ("Morgan", "morgan@pigskin-junkies.com", "pigskin78", 0),
-        ("Taylor", "taylor@pigskin-junkies.com", "pigskin90", 0),
-        ("Casey", "casey@pigskin-junkies.com", "pigskin11", 0),
+        ("Scott", "scott@pigskin-junkies.com", 1),
+        ("Alex", "alex@pigskin-junkies.com", 1),
+        ("Jamie", "jamie@pigskin-junkies.com", 0),
+        ("Morgan", "morgan@pigskin-junkies.com", 0),
+        ("Taylor", "taylor@pigskin-junkies.com", 0),
+        ("Casey", "casey@pigskin-junkies.com", 0),
     ]
     account_ids = {}
-    for name, email, password, is_commissioner in accounts:
+    for name, email, is_commissioner in accounts:
+        password = os.environ.get("PIGSKIN_JUNKIES_DEMO_PASSWORD") or secrets.token_urlsafe(32)
         cur = conn.execute(
             "INSERT INTO accounts (name, email, password_hash, is_commissioner) VALUES (?, ?, ?, ?)",
             (name, email, hash_password(password), is_commissioner),
@@ -2544,23 +2549,32 @@ def render_all_picks(conn, account, week_id=None):
     return render_layout("Pigskin Junkies | Full Pick Table", body, "/leaderboard", account)
 
 
-def render_trends(conn, account):
+def render_trends(conn, account, contest="regular"):
+    is_bowl = contest == "bowl"
     week = fetch_current_week(conn)
-    games = fetch_week_games(conn, week["id"])
+    games = (conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+             if is_bowl else fetch_week_games(conn, week["id"]))
     grouped = {game["id"]: {"counts": {}} for game in games}
-    for result in compute_week_results(conn, week["id"]):
-        _, selections = fetch_pick_bundle(conn, week["id"], result["entry_id"])
-        for game in games:
-            selected_team = selections.get(game["id"])
-            if selected_team:
-                counts = grouped[game["id"]]["counts"]
-                counts[selected_team] = counts.get(selected_team, 0) + 1
+    if is_bowl:
+        for row in conn.execute("""SELECT game_id, selected_team, COUNT(*) AS count
+            FROM bowl_picks GROUP BY game_id, selected_team"""):
+            if row["game_id"] in grouped:
+                grouped[row["game_id"]]["counts"][row["selected_team"]] = row["count"]
+    else:
+        for result in compute_week_results(conn, week["id"]):
+            _, selections = fetch_pick_bundle(conn, week["id"], result["entry_id"])
+            for game in games:
+                selected_team = selections.get(game["id"])
+                if selected_team:
+                    counts = grouped[game["id"]]["counts"]
+                    counts[selected_team] = counts.get(selected_team, 0) + 1
     cards = []
-    for game in games:
+    for index, game in enumerate(games, 1):
+        game_label = f"Game {index:02d}" if is_bowl else game["code"]
         if not has_game_started(game):
             cards.append(
                 f'''<article class="breakdown-card breakdown-card--hidden">
-                  <strong>{esc(game["code"])}</strong>
+                  <strong>{esc(game_label)}</strong>
                   <span>{esc(matchup_name(game))}</span>
                   <div class="pick-game-card__meta">{esc(game_meta(game))}</div>
                   <div class="pick-lock-notice"><strong>Pick trends unlock at kickoff</strong><span>Selections stay private until this game begins.</span></div>
@@ -2576,7 +2590,7 @@ def render_trends(conn, account):
         cards.append(
             f"""
             <article class="breakdown-card">
-              <strong>{esc(game["code"])}</strong>
+              <strong>{esc(game_label)}</strong>
               <span>{esc(matchup_name(game))}</span>
               <div class="pick-game-card__meta">{esc(game_meta(game))}</div>
               <div class="trend-scale">
@@ -2595,11 +2609,12 @@ def render_trends(conn, account):
     body = f"""
       <section class="page-hero">
         <div><p class="eyebrow">Participant view</p><h1>How the field leaned on each game</h1></div>
-        <div class="page-hero__actions"><span class="badge">{esc(week["label"])}</span></div>
+        <div class="page-hero__actions"><span class="badge">{esc('Bowl contest' if is_bowl else week["label"])}</span></div>
       </section>
       <section class="panel">
-        <div class="section-heading"><div><p class="section-label">Pick distribution</p><h2>Weekly trends</h2></div><span class="badge">Heavier-picked side stretches farther</span></div>
-        <div class="breakdown-grid">{''.join(cards)}</div>
+        <nav class="contest-switch" aria-label="Choose contest"><a class="button {'button--ghost' if is_bowl else 'button--primary'}" {'aria-current="page"' if not is_bowl else ''} href="/trends">Regular season</a><a class="button {'button--primary' if is_bowl else 'button--ghost'}" {'aria-current="page"' if is_bowl else ''} href="/trends?contest=bowl">Bowl contest</a></nav>
+        <div class="section-heading"><div><p class="section-label">Pick distribution</p><h2>{'Bowl trends' if is_bowl else 'Weekly trends'}</h2></div><span class="badge">Heavier-picked side stretches farther</span></div>
+        <div class="breakdown-grid">{''.join(cards) or '<div class="callout">No games have been added yet.</div>'}</div>
       </section>
     """
     return render_layout("Pigskin Junkies | Pick Trends", body, "/trends", account)
@@ -2736,7 +2751,7 @@ def register_participant(conn, form):
     entry_one = (form.get("entry_one") or "").strip()
     entry_two = (form.get("entry_two") or "").strip()
 
-    if not hmac.compare_digest(registration_password, REGISTRATION_PASSWORD):
+    if not REGISTRATION_PASSWORD or not hmac.compare_digest(registration_password, REGISTRATION_PASSWORD):
         return None, "The contest registration code was not correct."
     if not all([name, email, password, entry_one]):
         return None, "Please complete every required field."
@@ -3801,7 +3816,7 @@ def app(environ, start_response):
         return html_response(start_response, body)
 
     if path == "/trends" and method == "GET":
-        body = render_trends(conn, account)
+        body = render_trends(conn, account, query.get("contest", ["regular"])[0])
         conn.close()
         return html_response(start_response, body)
 
