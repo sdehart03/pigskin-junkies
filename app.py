@@ -1090,7 +1090,7 @@ def render_layout(title, body, active, account):
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=Source+Sans+3:wght@400;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/static/styles.css?v=20261202-contest-switch" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261202-home-locks" />
   </head>
   <body>
     <div class="site-shell">
@@ -1108,15 +1108,22 @@ def render_layout(title, body, active, account):
 </html>"""
 
 
+def home_lock_summary(games, empty_message):
+    open_games = [game for game in games if not is_game_locked(game) and game_kickoff(game)]
+    next_game = min(open_games, key=game_kickoff) if open_games else None
+    if next_game:
+        return game_lock_label(next_game), matchup_name(next_game), len(open_games)
+    return ("All games are locked" if games else "No games scheduled", empty_message, 0)
+
+
 def render_home(conn, account):
     week = fetch_current_week(conn)
     games = fetch_week_games(conn, week["id"])
     results = compute_week_results(conn, week["id"])
-    open_games = [game for game in games if not is_game_locked(game)]
-    next_game = open_games[0] if open_games else None
-    next_lock = game_lock_label(next_game) if next_game else "All games are locked"
-    next_matchup = matchup_name(next_game) if next_game else "The weekly card is complete"
-    headline = f"{week['label']} is ready." if open_games else f"{week['label']} is underway."
+    next_lock, next_matchup, open_count = home_lock_summary(games, "No open regular-season games")
+    bowl_games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
+    bowl_lock, bowl_matchup, bowl_open_count = home_lock_summary(bowl_games, "No open bowl games")
+    headline = f"{week['label']} is ready." if open_count else f"{week['label']} is underway."
     top_three = "".join(
         f'<a class="leader-card" href="/player?entry_id={item["entry_id"]}&week_id={week["id"]}"><strong>#{item["rank"]} {esc(item["display_name"])}</strong><span>{item["wins"]}/{item["total_games"]} correct</span></a>'
         for item in results[:3]
@@ -1133,11 +1140,20 @@ def render_home(conn, account):
           </div>
         </div>
         <aside class="hero__card home-week-card">
-          <p class="hero__card-label">This week</p>
-          <strong class="home-week-card__label">{esc(week["label"])}</strong>
-          <div class="home-week-card__item"><span>Next lock</span><strong>{esc(next_lock)}</strong></div>
-          <div class="home-week-card__item"><span>Matchup</span><strong>{esc(next_matchup)}</strong></div>
-          <span class="pill">{len(open_games)} games still open</span>
+          <div class="home-lock-section">
+            <p class="hero__card-label">Regular season</p>
+            <strong class="home-week-card__label">{esc(week["label"])}</strong>
+            <div class="home-week-card__item"><span>Next lock</span><strong>{esc(next_lock)}</strong></div>
+            <div class="home-week-card__item"><span>Matchup</span><strong>{esc(next_matchup)}</strong></div>
+            <span class="pill">{open_count} games still open</span>
+          </div>
+          <div class="home-lock-section">
+            <p class="hero__card-label">Bowl contest</p>
+            <div class="home-week-card__item"><span>Next lock</span><strong>{esc(bowl_lock)}</strong></div>
+            <div class="home-week-card__item"><span>Matchup</span><strong>{esc(bowl_matchup)}</strong></div>
+            <span class="pill">{bowl_open_count} games still open</span>
+            <a class="home-bowl-link" href="/bowl/picks">Open bowl picks</a>
+          </div>
         </aside>
       </section>
 

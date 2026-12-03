@@ -84,6 +84,20 @@ class BowlIntegrationTests(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT selected_team FROM bowl_picks WHERE entry_id=2").fetchone()[0], "Texas")
         self.assertIsNotNone(app.save_bowl_commissioner_picks(self.conn, dict(form, pick_1="Not a team")))
 
+    def test_home_next_lock_uses_kickoff_not_card_order(self):
+        games = [
+            {"kickoff": "2026-12-20T18:00", "away_team": "Late", "home_team": "Home", "away_rank": None, "home_rank": None},
+            {"kickoff": "2026-12-20T12:00", "away_team": "Early", "home_team": "Home", "away_rank": None, "home_rank": None},
+        ]
+        with patch.object(app, "contest_now", return_value=datetime(2026, 12, 20, 11, 0)):
+            lock, matchup, count = app.home_lock_summary(games, "None")
+            self.assertIn("11:59 AM", lock)
+            self.assertEqual(matchup, "Early at Home")
+            self.assertEqual(count, 2)
+        with patch.object(app, "contest_now", return_value=datetime(2026, 12, 21)):
+            self.assertEqual(app.home_lock_summary(games, "None"), ("All games are locked", "None", 0))
+        self.assertEqual(app.home_lock_summary([], "None"), ("No games scheduled", "None", 0))
+
 
 class ContestOverlapTests(unittest.TestCase):
     def test_regular_season_totals_remain_unchanged_when_bowl_is_scored(self):
