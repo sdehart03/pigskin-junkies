@@ -2355,7 +2355,11 @@ def render_bowl_all_picks(conn, account):
     results = bowl_results(conn)
     championship = next((game for game in games if game["is_championship"]), None)
     visible_guesses = championship and has_game_started(championship)
-    headers = ''.join(f'<th>{esc(matchup_name(game))}<br /><small>{esc(game["spread_text"])} | {game["points"]} pts</small></th>' for game in games)
+    headers = ''.join(
+        f'<th><small>{esc((game["site_note"] or "").split(" | ", 1)[0])}</small><br />'
+        f'{esc(matchup_name(game))}<br /><small>{esc(game["spread_text"])} | {game["points"]} pts</small></th>'
+        for game in games
+    )
     headers += '<th>Championship points</th><th>Passing yards</th><th>Rushing yards</th><th>Total</th>'
     rows = []
     for entry in results:
