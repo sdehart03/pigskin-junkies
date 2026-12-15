@@ -1128,6 +1128,42 @@ def render_home(conn, account):
     next_lock, next_matchup, open_count = home_lock_summary(games, "No open regular-season games")
     bowl_games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
     bowl_lock, bowl_matchup, bowl_open_count = home_lock_summary(bowl_games, "No open bowl games")
+    bowl_focus = bool(games and not open_count and bowl_games)
+    if bowl_focus:
+        bowl_leaders = bowl_results(conn)
+        top_three = "".join(
+            f'<a class="leader-card" href="/bowl"><strong>#{item["rank"]} {esc(item["name"])}</strong><span>{item["score"]} points</span></a>'
+            for item in bowl_leaders[:3]
+        ) or '<div class="callout">Standings will appear here as entries are submitted.</div>'
+        body = f"""
+          <section class="hero">
+            <div class="hero__copy">
+              <p class="eyebrow">College football pick'em</p>
+              <h1>Bowl contest is underway.</h1>
+              <p class="hero__lede">Make your bowl picks before each kickoff, then follow the standings throughout bowl season.</p>
+              <div class="hero__actions">
+                <a class="button button--primary" href="/bowl/picks">Open my bowl pick card</a>
+                <a class="button button--ghost" href="/bowl">Check bowl leaderboard</a>
+              </div>
+            </div>
+            <aside class="hero__card home-week-card">
+              <div class="home-lock-section">
+                <p class="hero__card-label">Bowl contest</p>
+                <div class="home-week-card__item"><span>Next lock</span><strong>{esc(bowl_lock)}</strong></div>
+                <div class="home-week-card__item"><span>Matchup</span><strong>{esc(bowl_matchup)}</strong></div>
+                <span class="pill">{bowl_open_count} games still open</span>
+              </div>
+            </aside>
+          </section>
+          <section class="panel">
+            <div class="section-heading">
+              <div><p class="section-label">Bowl contest</p><h2>Bowl leaders</h2></div>
+              <a class="button button--ghost button--small" href="/bowl">Full standings</a>
+            </div>
+            <div class="leader-grid">{top_three}</div>
+          </section>
+        """
+        return render_layout("Pigskin Junkies | Home", body, "/", account)
     headline = f"{week['label']} is ready." if open_count else f"{week['label']} is underway."
     top_three = "".join(
         f'<a class="leader-card" href="/player?entry_id={item["entry_id"]}&week_id={week["id"]}"><strong>#{item["rank"]} {esc(item["display_name"])}</strong><span>{item["wins"]}/{item["total_games"]} correct</span></a>'
