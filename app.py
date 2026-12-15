@@ -1121,6 +1121,13 @@ def home_lock_summary(games, empty_message):
     return ("All games are locked" if games else "No games scheduled", empty_message, 0)
 
 
+def bowl_contest_is_primary(conn):
+    week = fetch_current_week(conn)
+    games = fetch_week_games(conn, week["id"]) if week else []
+    return bool(games and all(is_game_locked(game) for game in games)
+                and conn.execute("SELECT 1 FROM bowl_games LIMIT 1").fetchone())
+
+
 def render_home(conn, account):
     week = fetch_current_week(conn)
     games = fetch_week_games(conn, week["id"])
@@ -1128,7 +1135,7 @@ def render_home(conn, account):
     next_lock, next_matchup, open_count = home_lock_summary(games, "No open regular-season games")
     bowl_games = conn.execute("SELECT * FROM bowl_games ORDER BY display_order, id").fetchall()
     bowl_lock, bowl_matchup, bowl_open_count = home_lock_summary(bowl_games, "No open bowl games")
-    bowl_focus = bool(games and not open_count and bowl_games)
+    bowl_focus = bowl_contest_is_primary(conn)
     if bowl_focus:
         bowl_leaders = bowl_results(conn)
         top_three = "".join(
@@ -2341,7 +2348,7 @@ def render_bowl_picks(conn, account, entry_id=None):
         cards.append(f'<fieldset class="pick-game-card" data-bowl-game="{game["id"]}"><legend>{esc(matchup_name(game))} | {game["points"]} {point_label}</legend><div class="pick-game-card__meta">{esc(pick_card_meta(game))}</div><div class="pick-options">{options}</div>{tiebreak}{"<span>Locked</span>" if locked else ""}</fieldset>')
     entry_options = ''.join(f'<option value="{entry["id"]}" {"selected" if entry["id"] == active["id"] else ""}>{esc(entry["display_name"])}</option>' for entry in entries)
     body = f'''<section class="page-hero"><div><p class="eyebrow">Bowl contest</p><h1>Make your bowl picks</h1></div></section>
-      <section class="panel"><nav class="contest-switch" aria-label="Choose contest"><a class="button button--ghost" href="/picks">Regular season</a><a class="button button--primary" aria-current="page" href="/bowl/picks">Bowl contest</a></nav>
+      <section class="panel"><nav class="contest-switch" aria-label="Choose contest"><a class="button button--ghost" href="/picks?contest=regular">Regular season</a><a class="button button--primary" aria-current="page" href="/bowl/picks">Bowl contest</a></nav>
       <p><a href="/bowl">View bowl leaderboard</a></p>
       <p>Each game locks one minute before kickoff. Championship guesses save with the championship pick.</p>
       <label>Entry<select id="bowl-entry" onchange="location.href='/bowl/picks?entry_id='+encodeURIComponent(this.value)">{entry_options}</select></label>
@@ -3810,6 +3817,9 @@ def app(environ, start_response):
         return text_response(start_response, "Pick saved.")
 
     if path == "/picks" and method == "GET":
+        if query.get("contest", [""])[0] != "regular" and not query.get("entry_id", [""])[0] and bowl_contest_is_primary(conn):
+            conn.close()
+            return redirect(start_response, "/bowl/picks" if account else "/login")
         if account:
             entry_override = query.get("entry_id", [""])[0]
             if entry_override:
